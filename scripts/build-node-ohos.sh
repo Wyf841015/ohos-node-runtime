@@ -246,11 +246,15 @@ fi
 echo "    ${CONFIGURE_ARGS}"
 ./configure ${CONFIGURE_ARGS}
 
-# --- Build + install ------------------------------------------------------------
-echo "==> Building (make -j${MAKE_JOBS}) ..."
-make -j"${MAKE_JOBS}"
-echo "==> Installing ..."
-make install
+# --- Build ----------------------------------------------------------------------
+# Plan A's version script only exports the host contract (node::Start + uv_* +
+# napi_*).  Executable targets (node / embedtest / cctest) link against
+# libnode.so and need internal symbols, so they fail to link once those are
+# localized.  We only ship libnode.so, so build that target alone (its deps:
+# V8/ICU/OpenSSL static libs, generated sources and snapshots, are built
+# automatically as part of the target graph).
+echo "==> Building libnode target only (make -C out BUILDTYPE=Release -j${MAKE_JOBS} libnode) ..."
+make -C out BUILDTYPE=Release -j"${MAKE_JOBS}" libnode
 
 # --- Locate libnode.so ----------------------------------------------------------
 LIBNODE=""
