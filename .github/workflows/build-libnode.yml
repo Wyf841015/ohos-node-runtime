@@ -25,10 +25,11 @@ on:
           - x64
           - both
       llvm_url:
-        description: "Pinned OpenHarmony LLVM-19 daily-build tarball URL"
+        description: "clang toolchain tarball URL (OHOS LLVM 19.1.4 mirror or legacy daily bundle)"
         required: true
-        # Daily build 20261024 (contains llvm-linux-x86_64 + ohos-sysroot + libcxx-ndk)
-        default: "https://cidownload.openharmony.cn/version/Daily_Version/LLVM-19/20261024_061421/version-Daily_Version-LLVM-19-20261024_061421-LLVM-19.tar.gz"
+        # OHOS LLVM 19.1.4 mirror release (github.com/openharmony-rs/ohos-llvm-toolchains).
+        # The legacy cidownload.openharmony.cn daily tarball now returns HTTP 403.
+        default: "https://github.com/openharmony-rs/ohos-llvm-toolchains/releases/download/toolchain-19.1.4-79830f/clang_linux-x86_64-79830f-20260223.tar.gz"
         type: string
 
 permissions:
@@ -45,7 +46,12 @@ jobs:
         # dispatch keeps the arm64/x64/both choice. Coalesce null on push safely.
         arch: ${{ github.event_name == 'push' && fromJSON('["arm64"]') || fromJSON((inputs.arch == 'both' && '["arm64","x64"]') || format('["{0}"]', inputs.arch || 'arm64')) }}
     env:
-      LLVM_URL_DEFAULT: https://cidownload.openharmony.cn/version/Daily_Version/LLVM-19/20261024_061421/version-Daily_Version-LLVM-19-20261024_061421-LLVM-19.tar.gz
+      LLVM_URL_DEFAULT: https://github.com/openharmony-rs/ohos-llvm-toolchains/releases/download/toolchain-19.1.4-79830f/clang_linux-x86_64-79830f-20260223.tar.gz
+      # OpenHarmony API 26 native sysroot (from DevEco SDK 26.0.0.105, matches the
+      # target device API level). Mirrored as a fork release asset because the
+      # upstream ohos-sysroot.tar.gz came from the now-403 daily build service.
+      SYSROOT_URL: https://github.com/Wyf841015/ohos-node-runtime/releases/download/toolchain-assets/ohos-sysroot-api26.tar.gz
+      LIBCXX_NDK_URL: https://github.com/openharmony-rs/ohos-llvm-toolchains/releases/download/toolchain-19.1.4-79830f/libcxx-ndk_linux-x86_64-79830f-20260223.tar.gz
       BUILD_DIR: ${{ github.workspace }}/.build
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +82,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential curl file make python3 \
-            tar xz-utils jq ccache
+            tar xz-utils jq ccache patchelf
 
       # Cross-compiling V8 (thousands of Torque-generated CSA TUs + Maglev/TurboFan)
       # spawns 4 clang++ processes that can peak well above the runner's 16 GB RAM,
@@ -126,33 +132,60 @@ jobs:
 
       - name: Extract LLVM-19 (clang + sysroot + libc++)
         run: |
+          set -euo pipefail
           cd "$BUILD_DIR"
+          rm -rf llvm19-pkg llvm-19
           mkdir -p llvm19-pkg llvm-19
           tar -zxf LLVM-19.tar.gz -C llvm19-pkg
-          echo "== Outer package contents =="
-          ls -lh llvm19-pkg/
-          cd llvm-19
-          tar -zxf ../llvm19-pkg/llvm-linux-x86_64.tar.gz
-          if [ -f ../llvm19-pkg/ohos-sysroot.tar.gz ]; then
-            tar -zxf ../llvm19-pkg/ohos-sysroot.tar.gz
+          if [ -f llvm19-pkg/llvm-linux-x86_64.tar.gz ]; then
+            # Legacy daily bundle: nested llvm-linux-x86_64.tar.gz + ohos-sysroot + libcxx-ndk.
+            ( cd llvm-19 && tar -zxf ../llvm19-pkg/llvm-linux-x86_64.tar.gz )
+            if [ -f llvm19-pkg/ohos-sysroot.tar.gz ]; then
+              tar -zxf llvm19-pkg/ohos-sysroot.tar.gz -C llvm-19
+            fi
+          else
+            # Mirror tarball: single top-level dir holding bin/ lib/ include/.
+            TOP=$(find llvm19-pkg -mindepth 1 -maxdepth 1 -type d | head -1)
+            [ -n "$TOP" ] || { echo "ERROR: cannot locate toolchain root in LLVM-19.tar.gz"; exit 1; }
+            mv "$TOP" llvm-19/llvm
           fi
           echo "== clang wrappers =="
-          ls llvm/bin/ | grep -E 'unknown-linux-ohos-clang$|unknown-linux-ohos-clang\+\+$' | head
-          # libc++_shared.so from the NDK libcxx package. Each tarball is
-          # multi-arch (arm/arm64/x86_64 subdirs), so extract ONLY the one for
-          # the arch we are building to avoid later picking the wrong triple.
-          case "${{ matrix.arch }}" in
-            arm64) LIBCXX_ARCH=aarch64 ;;
-            x64)   LIBCXX_ARCH=x86_64 ;;
-          esac
-          LIBCXX_TGZ="../llvm19-pkg/libcxx-ndk-linux-${LIBCXX_ARCH}.tar.gz"
-          if [ -f "$LIBCXX_TGZ" ]; then
-            mkdir -p libcxx-ndk
-            tar -zxf "$LIBCXX_TGZ" -C libcxx-ndk
-            find libcxx-ndk -name 'libc++_shared.so' | head
-          else
-            echo "ERROR: missing $LIBCXX_TGZ" >&2; exit 1
+          ls llvm-19/llvm/bin/ | grep -E 'unknown-linux-ohos-clang(\+\+)?$' | head || true
+
+          # --- sysroot (OHOS API 26 native) ---
+          if [ ! -d llvm-19/sysroot ]; then
+            echo "== Downloading OHOS sysroot =="
+            curl -fL --retry 5 --retry-delay 10 --connect-timeout 30 --max-time 600 \
+              -o ohos-sysroot.tar.gz "$SYSROOT_URL"
+            tar -zxf ohos-sysroot.tar.gz -C llvm-19
           fi
+          ls -d llvm-19/sysroot/usr/include llvm-19/sysroot/usr/lib/*-linux-ohos
+
+          # --- libcxx-ndk (matching-arch libc++_shared.so) ---
+          rm -rf llvm-19/libcxx-ndk
+          mkdir -p llvm-19/libcxx-ndk
+          echo "== Downloading libcxx-ndk =="
+          curl -fL --retry 5 --retry-delay 10 --connect-timeout 30 --max-time 600 \
+            -o libcxx-ndk.tar.gz "$LIBCXX_NDK_URL"
+          tar -zxf libcxx-ndk.tar.gz -C llvm-19/libcxx-ndk
+          find llvm-19/libcxx-ndk -name 'libc++.so' | head
+
+          # --- SONAME normalisation -------------------------------------------
+          # The mirror release names the shared libc++ "libc++.so" (SONAME
+          # libc++.so); the shipped HAP and the previous baseline libnode.so both
+          # use DT_NEEDED=libc++_shared.so. Patch the SONAME so the link step
+          # records libc++_shared.so and the bundled copy is self-consistent.
+          case "${{ matrix.arch }}" in
+            arm64) LIBDIR=aarch64-linux-ohos ;;
+            x64)   LIBDIR=x86_64-linux-ohos ;;
+          esac
+          for cand in "llvm-19/llvm/lib/${LIBDIR}/libc++.so" \
+                      "llvm-19/libcxx-ndk"/*/lib/"${LIBDIR}"/libc++.so; do
+            if [ -f "$cand" ]; then
+              patchelf --set-soname libc++_shared.so "$cand"
+              echo "SONAME patched: $cand -> $(patchelf --print-soname "$cand")"
+            fi
+          done
 
       # --- Node.js source -------------------------------------------------------
       - name: Cache Node.js source
@@ -200,19 +233,26 @@ jobs:
       # the bundled libc++ from being x86_64/arm32 for an arm64 engine.
       - name: Bundle libc++_shared.so
         run: |
+          set -euo pipefail
           case "${{ matrix.arch }}" in
-            arm64) LIBCXX_TRIPLE=aarch64-unknown-linux-ohos ;;
-            x64)   LIBCXX_TRIPLE=x86_64-unknown-linux-ohos ;;
+            arm64) LIBCXX_LIBDIR=aarch64-linux-ohos ;;
+            x64)   LIBCXX_LIBDIR=x86_64-linux-ohos ;;
           esac
           LIBCXX=$(find "$BUILD_DIR/llvm-19/libcxx-ndk" \
-            -path "*/lib/${LIBCXX_TRIPLE}/libc++_shared.so" | head -1)
+            -path "*/lib/${LIBCXX_LIBDIR}/libc++_shared.so" -print -quit)
+          if [ -z "$LIBCXX" ]; then
+            LIBCXX=$(find "$BUILD_DIR/llvm-19/libcxx-ndk" \
+              -path "*/lib/${LIBCXX_LIBDIR}/libc++.so" -print -quit)
+          fi
           if [ -z "$LIBCXX" ] || [ ! -f "$LIBCXX" ]; then
-            echo "ERROR: ${LIBCXX_TRIPLE} libc++_shared.so not found in libcxx-ndk" >&2
+            echo "ERROR: ${LIBCXX_LIBDIR} libc++(_shared).so not found in libcxx-ndk" >&2
             exit 1
           fi
+          patchelf --set-soname libc++_shared.so "$LIBCXX"
+          "$BUILD_DIR/llvm-19/llvm/bin/llvm-strip" --strip-unneeded "$LIBCXX" || true
           cp "$LIBCXX" dist/libc++_shared.so
           echo "Bundled: $LIBCXX"
-          ls -lh dist/libc++_shared.so
+          ls -lh "$LIBCXX" dist/libc++_shared.so
 
       # --- Verify ---------------------------------------------------------------
       - name: Verify build output
@@ -229,6 +269,20 @@ jobs:
           echo ""
           echo "== DT_NEEDED =="
           readelf -d "$SO" | grep NEEDED
+          readelf -d "$SO" | grep -q 'Shared library: \[libc++_shared.so\]' || {
+            echo "ERROR: DT_NEEDED must reference libc++_shared.so" >&2; exit 1; }
+          echo ""
+          echo "== Export surface convergence (plan A) =="
+          NEXP=$(nm -D --defined-only "$SO" | wc -l)
+          echo "dynamic defined exports: $NEXP (baseline: 114601)"
+          if [ "$NEXP" -gt 2000 ]; then
+            echo "ERROR: export convergence failed (${NEXP} exports)" >&2; exit 1
+          fi
+          for sym in _ZN4node5StartEiPPc uv_default_loop uv_async_init uv_async_send uv_stop; do
+            nm -D --defined-only "$SO" | grep -qw "$sym" || {
+              echo "ERROR: missing required host symbol ${sym}" >&2; exit 1; }
+          done
+          echo "host dlsym contract: OK"
           echo ""
           echo "== Architecture gate: engine AND libc++ must be ${{ matrix.arch }} =="
           case "${{ matrix.arch }}" in
