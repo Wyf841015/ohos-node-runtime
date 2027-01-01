@@ -1,0 +1,27 @@
+/* libnode-exports.map — linker version script (plan A, strict-equivalence trim).
+ *
+ * Purpose: keep ONLY the entry points the OpenHarmony host resolves at runtime
+ * through dlopen("libnode.so") + dlsym(), and localize every other symbol
+ * (V8 / ICU / OpenSSL / abseil / libc++ / node internals).
+ *
+ * Host contract (entry/src/main/cpp/catvod_node_napi.c):
+ *   node::Start(int, char**)   -> _ZN4node5StartEiPPc
+ *   uv_default_loop / uv_async_init / uv_async_send / uv_stop
+ * Node-API entry points are kept as well so future native addons/bridges keep
+ * working; nothing else is observable from outside the DSO.
+ *
+ * Anonymous version node (no name) => symbols stay unversioned, and lld treats
+ * them as local: no .dynsym/.dynstr/.hash entries are emitted for them.
+ */
+{
+  global:
+    _ZN4node5StartEiPPc;
+    uv_default_loop;
+    uv_async_init;
+    uv_async_send;
+    uv_stop;
+    napi_*;
+    node_api_*;
+  local:
+    *;
+};

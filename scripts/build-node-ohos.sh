@@ -68,6 +68,54 @@ export CXXFLAGS="${CXXFLAGS:-} -DNDEBUG"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# --- Plan A trim (strict equivalence, no feature removed) ----------------------
+# 1) Export-surface convergence: libnode.so ships with default visibility and
+#    ~114k dynamic exports (V8/ICU/OpenSSL/abseil/libc++/node), costing ~17.8 MB
+#    of .dynsym+.dynstr+.hash+.gnu.hash.  A version script + -u roots localizes
+#    everything except the 5 host dlsym() entry points (+ napi_*), and
+#    -ffunction-sections -fdata-sections + --gc-sections drops unreachable code.
+#    Runtime behaviour is unchanged: the host contract is preserved and all
+#    internal references are resolved at static link time.
+# 2) --without-npm --without-corepack keep npm/corepack out of the installed
+#    tree; neither is compiled into libnode.so.
+# Deliberately NOT forced: --without-node-options (changes NODE_OPTIONS handling
+# for ~0 bytes) and --v8-disable-temporal-support (not a configure switch in
+# Node 24.x; the guard below already skips it when unavailable).
+export CFLAGS="${CFLAGS} -ffunction-sections -fdata-sections"
+export CXXFLAGS="${CXXFLAGS} -ffunction-sections -fdata-sections"
+TRIM_EXPORT_MAP_SRC="${SCRIPT_DIR}/libnode-exports.map"
+TRIM_EXPORT_MAP="${NODE_SRC}/libnode-exports.map"
+if [ -f "${TRIM_EXPORT_MAP_SRC}" ] && [ -f "${NODE_SRC}/node.gyp" ]; then
+    cp "${TRIM_EXPORT_MAP_SRC}" "${TRIM_EXPORT_MAP}"
+    python3 - "${NODE_SRC}/node.gyp" "${TRIM_EXPORT_MAP}" <<'GYPEOF'
+import sys
+gyp, map_path = sys.argv[1], sys.argv[2]
+src = open(gyp, encoding='utf-8').read()
+if '--version-script=' in src:
+    print('==> node.gyp already carries the export version script - skipping')
+    sys.exit(0)
+marker = "'target_name': '<(node_lib_target_name)',"
+if src.count(marker) != 1:
+    sys.exit('ERROR: libnode target marker not found exactly once in node.gyp')
+i = src.index(marker) + len(marker)
+block = (
+    "\n      'ldflags': [\n"
+    "        '-Wl,--version-script=%s',\n"
+    "        '-Wl,--gc-sections',\n"
+    "        '-Wl,-u,_ZN4node5StartEiPPc',\n"
+    "        '-Wl,-u,uv_default_loop',\n"
+    "        '-Wl,-u,uv_async_init',\n"
+    "        '-Wl,-u,uv_async_send',\n"
+    "        '-Wl,-u,uv_stop',\n"
+    "      ]," % map_path
+)
+open(gyp, 'w', encoding='utf-8').write(src[:i] + block + src[i:])
+print('==> Patched node.gyp: libnode ldflags += export version script + --gc-sections')
+GYPEOF
+else
+    echo "==> WARNING: trim export map or node.gyp missing - building untrimmed"
+fi
+
 # --- Patches --------------------------------------------------------------------
 cd "${NODE_SRC}"
 
@@ -189,6 +237,8 @@ CONFIGURE_ARGS="--dest-cpu=${ARCH} \
   --cross-compiling \
   --openssl-no-asm \
   --shared \
+  --without-npm \
+  --without-corepack \
   --prefix=${INSTALL_PREFIX}"
 if ./configure --help 2>&1 | grep -q -- "--v8-disable-temporal-support"; then
     CONFIGURE_ARGS="${CONFIGURE_ARGS} --v8-disable-temporal-support"
@@ -220,4 +270,18 @@ echo "==> Stripping ..."
 # --- Output ---------------------------------------------------------------------
 cp "${LIBNODE}" "${OUT_DIR}/libnode-${ARCH}.so"
 echo "==> Output: ${OUT_DIR}/libnode-${ARCH}.so ($(du -h "${OUT_DIR}/libnode-${ARCH}.so" | cut -f1))"
+
+# --- Export-surface gate (plan A) ---------------------------------------------
+NM="${LLVM_DIR}/bin/llvm-nm"
+if [ -x "${NM}" ]; then
+    NEXP=$("${NM}" -D --defined-only "${OUT_DIR}/libnode-${ARCH}.so" | wc -l)
+    echo "==> Dynamic defined exports: ${NEXP}"
+    for sym in _ZN4node5StartEiPPc uv_default_loop uv_async_init uv_async_send uv_stop; do
+        if ! "${NM}" -D --defined-only "${OUT_DIR}/libnode-${ARCH}.so" | grep -qw "${sym}"; then
+            echo "ERROR: required host symbol ${sym} is not exported" >&2
+            exit 1
+        fi
+    done
+    echo "==> Host dlsym() contract (node::Start + 4 uv_*) preserved"
+fi
 file "${OUT_DIR}/libnode-${ARCH}.so"
