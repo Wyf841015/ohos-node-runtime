@@ -63,6 +63,36 @@ else
 fi
 export CC_host="gcc"
 export CXX_host="g++"
+
+# --- libc++ ABI overlay -------------------------------------------------------
+# The LLVM tarball ships upstream libc++ headers whose inline namespace differs
+# from the one shipped in OHOS libc++_shared.so (the OpenHarmony NDK config sets
+# _LIBCPP_ABI_NAMESPACE=__n1 in __config_site, while the bundled headers produce
+# a different namespace).  Compiling with the wrong namespace yields a libnode.so
+# whose std::* imports no libc++_shared.so on the device exports (dlopen fails).
+# libcxx-ndk ships an overlay dir (include/libcxx-ohos/include/c++/v1) holding
+# just __config + __config_site; prepending it with -isystem makes the compiler
+# pick the OHOS config while all other libc++ headers still come from the
+# toolchain.  Put it on CC/CXX (not CFLAGS/CXXFLAGS) so host builds (gcc/g++)
+# are not affected.
+LIBCXX_OHOS_INC=""
+for cand in \
+    "${LLVM_DIR}/../libcxx-ndk"/*/include/libcxx-ohos/include/c++/v1 \
+    "${LLVM_DIR}/../libcxx-ndk/include/libcxx-ohos/include/c++/v1"; do
+    if [ -f "${cand}/__config_site" ]; then
+        LIBCXX_OHOS_INC="${cand}"
+        break
+    fi
+done
+if [ -n "${LIBCXX_OHOS_INC}" ]; then
+    CC="${CC} -isystem ${LIBCXX_OHOS_INC}"
+    CXX="${CXX} -isystem ${LIBCXX_OHOS_INC}"
+    echo "==> libc++ ABI overlay: ${LIBCXX_OHOS_INC} ($(grep -m1 _LIBCPP_ABI_NAMESPACE "${LIBCXX_OHOS_INC}/__config_site" || true))"
+else
+    echo "ERROR: OHOS libc++ overlay headers (include/libcxx-ohos/.../__config_site) not found;" >&2
+    echo "       building without it would mix libc++ inline namespaces (ABI mismatch)." >&2
+    exit 1
+fi
 export CFLAGS="${CFLAGS:-} -DNDEBUG"
 export CXXFLAGS="${CXXFLAGS:-} -DNDEBUG"
 
